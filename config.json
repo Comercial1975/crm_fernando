@@ -1,0 +1,15 @@
+{
+  "excel_path": "clientes.xlsx",
+  "columns": {
+    "name": "Nome",
+    "address": "Morada",
+    "city": "Localidade",
+    "postal_code": "CodPostal",
+    "province": "Provincia",
+    "lat": "Latitud",
+    "lng": "Longitud"
+  },
+  "geocode_fields": ["Morada", "Localidade", "Provincia", "CodPostal"],
+  "default_country": "España"
+}
+

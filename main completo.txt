@@ -1,0 +1,620 @@
+import json
+import pandas as pd
+import streamlit as st
+from geopy.geocoders import Nominatim
+from geopy.extra.rate_limiter import RateLimiter
+import folium
+from streamlit_folium import st_folium
+from folium.plugins import HeatMap
+import math
+from datetime import datetime
+
+# ---------------- CONFIG ----------------
+
+def load_config():
+    with open("config.json", "r", encoding="utf-8") as f:
+        return json.load(f)
+
+# ---------------- UTILIDADES ----------------
+
+def haversine(lat1, lon1, lat2, lon2):
+    R = 6371
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi/2)**2 + math.cos(phi1)*math.cos(phi2)*math.sin(dlambda/2)**2
+    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
+
+def greedy_route(df, start_lat, start_lng):
+    remaining = df.copy()
+    route = []
+    current_lat, current_lng = start_lat, start_lng
+
+    while not remaining.empty:
+        remaining["dist"] = remaining.apply(
+            lambda r: haversine(current_lat, current_lng, r["Latitud"], r["Longitud"]),
+            axis=1
+        )
+        next_row = remaining.sort_values("dist").iloc[0]
+        route.append(next_row)
+        current_lat, current_lng = next_row["Latitud"], next_row["Longitud"]
+        remaining = remaining.drop(next_row.name)
+
+    return pd.DataFrame(route)
+
+def geocode_address(address):
+    geolocator = Nominatim(user_agent="crm_rutas_app")
+    geocode = RateLimiter(geolocator.geocode, min_delay_seconds=1)
+    try:
+        location = geocode(address)
+        if location:
+            return location.latitude, location.longitude
+    except:
+        pass
+    return None, None
+# ---------------- APP PRINCIPAL ----------------
+
+def main():
+    st.set_page_config(page_title="CRM Comercial Fernando", layout="wide")
+
+    cfg = load_config()
+    df = pd.read_excel(cfg["excel_path"])
+
+    # ---------------- MENÚ LATERAL ----------------
+    st.sidebar.title("📌 Menú principal")
+
+    menu = st.sidebar.radio(
+        "Navegación",
+        [
+            "📊 Dashboard",
+            "👥 Clientes",
+            "➕ Añadir cliente",
+            "📝 Historial",
+            "🗺️ Mapa",
+            "🔥 Heatmap",
+            "🚗 Rutas"
+        ]
+    )
+
+    # ---------------- CONTENEDOR PRINCIPAL ----------------
+    if menu == "📊 Dashboard":
+        mostrar_dashboard(df, cfg)
+
+    elif menu == "👥 Clientes":
+        mostrar_clientes(df, cfg)
+
+    elif menu == "➕ Añadir cliente":
+        formulario_nuevo_cliente(df, cfg)
+
+    elif menu == "📝 Historial":
+        mostrar_historial(df, cfg)
+
+    elif menu == "🗺️ Mapa":
+        mostrar_mapa(df, cfg)
+
+    elif menu == "🔥 Heatmap":
+        mostrar_heatmap(df, cfg)
+
+    elif menu == "🚗 Rutas":
+        mostrar_rutas(df, cfg)
+# ---------------- DASHBOARD ----------------
+
+def mostrar_dashboard(df, cfg):
+
+    st.title("📊 Dashboard general")
+
+    # ---------------- FILTROS ----------------
+    st.subheader("🎛️ Filtros")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        provincia_sel = st.selectbox(
+            "Provincia",
+            ["(Todas)"] + sorted(df["Provincia"].dropna().unique().tolist())
+        )
+
+        localidad_sel = st.selectbox(
+            "Localidade",
+            ["(Todas)"] + sorted(df["Localidade"].dropna().unique().tolist())
+        )
+
+        prox_sel = st.selectbox(
+            "Próxima visita",
+            ["(Todas)", "Con fecha", "Sin fecha"]
+        )
+
+    with col2:
+        estado_sel = st.selectbox(
+            "Estado",
+            ["(Todos)"] + sorted(df["Estado"].dropna().unique().tolist())
+        )
+
+        ruta_sel = st.selectbox(
+            "Incluido en ruta",
+            ["(Todos)", "Sí", "No"]
+        )
+
+        if st.button("🔄 Geocodificar direcciones"):
+            with st.spinner("Geocodificando…"):
+                for idx, row in df.iterrows():
+                    if pd.isna(row["Latitud"]) or pd.isna(row["Longitud"]):
+                        address = f"{row['Morada']}, {row['Localidade']}, {row['Provincia']}"
+                        lat, lng = geocode_address(address)
+                        df.at[idx, "Latitud"] = lat
+                        df.at[idx, "Longitud"] = lng
+                df.to_excel(cfg["excel_path"], index=False)
+            st.success("Geocodificación completada.")
+
+    # ---------------- APLICAR FILTROS ----------------
+    if provincia_sel != "(Todas)":
+        df = df[df["Provincia"] == provincia_sel]
+
+    if localidad_sel != "(Todas)":
+        df = df[df["Localidade"] == localidad_sel]
+
+    if prox_sel == "Con fecha":
+        df = df[df["Próxima_visita"].notna()]
+    elif prox_sel == "Sin fecha":
+        df = df[df["Próxima_visita"].isna()]
+
+    if estado_sel != "(Todos)":
+        df = df[df["Estado"] == estado_sel]
+
+    if ruta_sel != "(Todos)":
+        df = df[df["RutaSí/No"] == ruta_sel]
+
+    # ---------------- MÉTRICAS ----------------
+    st.subheader("📈 Resumen")
+
+    colA, colB, colC = st.columns(3)
+
+    with colA:
+        st.metric("Clientes visibles", len(df))
+
+    with colB:
+        st.metric("Clientes con próxima visita", df["Próxima_visita"].notna().sum())
+
+    with colC:
+        st.metric("Clientes sin visitar", (df["Estado"] == "SIN VISITA").sum())
+
+    # ---------------- GRÁFICOS ----------------
+    st.markdown("---")
+    st.subheader("📊 Distribución")
+
+    colG1, colG2 = st.columns(2)
+
+    with colG1:
+        st.write("Clientes por provincia")
+        prov_counts = df["Provincia"].value_counts()
+        st.bar_chart(prov_counts)
+
+    with colG2:
+        st.write("Clientes por estado")
+        est_counts = df["Estado"].value_counts()
+        st.bar_chart(est_counts)
+
+    # ---------------- PRÓXIMAS VISITAS ----------------
+    st.markdown("---")
+    st.subheader("📅 Próximas visitas")
+
+    df_prox = df[df["Próxima_visita"].notna()].copy()
+
+    if df_prox.empty:
+        st.info("No hay próximas visitas programadas.")
+    else:
+        df_prox = df_prox.sort_values("Próxima_visita").head(10)
+        st.dataframe(
+            df_prox[["Nome", "Próxima_visita", "Observaciones"]],
+            width="stretch"
+        )
+# ---------------- CLIENTES (EDITOR) ----------------
+
+def mostrar_clientes(df, cfg):
+
+    st.title("👥 Clientes")
+
+    st.subheader("🔍 Buscar cliente")
+    busqueda = st.text_input("Introduce parte del nombre:")
+
+    df_filtrado = df.copy()
+    if busqueda.strip() != "":
+        df_filtrado = df_filtrado[df_filtrado["Nome"].str.contains(busqueda, case=False, na=False)]
+
+    st.subheader("✏️ Editor de clientes")
+    df_editado = st.data_editor(
+        df_filtrado,
+        width="stretch",
+        hide_index=True,
+        num_rows="dynamic"
+    )
+
+    if st.button("💾 Guardar cambios"):
+        df.update(df_editado)
+        df.to_excel(cfg["excel_path"], index=False)
+        st.success("Cambios guardados correctamente.")
+
+
+# ---------------- AÑADIR CLIENTE NUEVO ----------------
+
+def formulario_nuevo_cliente(df, cfg):
+
+    st.title("➕ Añadir nuevo cliente")
+
+    st.write("Completa el formulario para registrar un nuevo cliente. La geocodificación es automática.")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        nome = st.text_input("Nome")
+        morada = st.text_input("Morada")
+        localidade = st.text_input("Localidade")
+        provincia = st.text_input("Provincia")
+        tlm = st.text_input("Tlm.")
+        email = st.text_input("E-mail")
+
+    with col2:
+        estado = st.selectbox("Estado", ["SIN VISITA", "PENDIENTE", "VISITADO", "OTRO"])
+        ruta = st.selectbox("RutaSí/No", ["No", "Sí"])
+        observaciones = st.text_area("Observaciones")
+        ultima = st.date_input("Última visita", value=None)
+        proxima = st.date_input("Próxima visita", value=None)
+
+    if st.button("💾 Guardar cliente nuevo"):
+
+        # Geocodificación automática
+        address = f"{morada}, {localidade}, {provincia}"
+        lat, lng = geocode_address(address)
+
+        url_maps = f"https://www.google.com/maps/search/{nome} {morada} {localidade} {provincia}".replace(" ", "+")
+
+        nueva_fila = {
+            "Nome": nome,
+            "Morada": morada,
+            "Localidade": localidade,
+            "Tlm.": tlm,
+            "E-mail": email,
+            "Provincia": provincia,
+            "Última_visita": ultima,
+            "Observaciones": observaciones,
+            "Próxima_visita": proxima,
+            "Estado": estado,
+            "URL_Google_Maps": url_maps,
+            "RutaSí/No": ruta,
+            "Latitud": lat,
+            "Longitud": lng
+        }
+
+        df = pd.concat([df, pd.DataFrame([nueva_fila])], ignore_index=True)
+        df.to_excel(cfg["excel_path"], index=False)
+
+        st.success("Cliente añadido correctamente.")
+        st.info("Si la dirección era correcta, el cliente ya aparece en el mapa.")
+
+
+# ---------------- HISTORIAL ----------------
+
+def mostrar_historial(df, cfg):
+
+    st.title("📝 Historial de visitas")
+
+    try:
+        df_hist = pd.read_excel(cfg["excel_path"], sheet_name="Historial")
+    except:
+        df_hist = pd.DataFrame(columns=["Cliente", "Fecha", "Resultado", "Notas"])
+
+    st.subheader("➕ Registrar nueva visita")
+
+    colA, colB = st.columns(2)
+
+    with colA:
+        cliente_sel = st.selectbox("Cliente", df["Nome"].tolist())
+
+    with colB:
+        fecha_visita = st.date_input("Fecha de visita")
+
+    resultado = st.selectbox("Resultado", ["Visita realizada", "No localizado", "Pendiente", "Otro"])
+    notas = st.text_area("Notas")
+
+    if st.button("💾 Guardar visita"):
+        nueva = {
+            "Cliente": cliente_sel,
+            "Fecha": fecha_visita,
+            "Resultado": resultado,
+            "Notas": notas
+        }
+        df_hist = pd.concat([df_hist, pd.DataFrame([nueva])], ignore_index=True)
+
+        with pd.ExcelWriter(cfg["excel_path"], engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
+            df_hist.to_excel(writer, sheet_name="Historial", index=False)
+
+        st.success("Visita registrada correctamente.")
+
+    st.markdown("---")
+    st.subheader("📚 Historial completo")
+
+    # Filtros del historial
+    col1, col2 = st.columns(2)
+
+    with col1:
+        filtro_cliente = st.selectbox("Filtrar por cliente", ["(Todos)"] + df["Nome"].unique().tolist())
+
+    with col2:
+        filtro_resultado = st.selectbox("Filtrar por resultado", ["(Todos)", "Visita realizada", "No localizado", "Pendiente", "Otro"])
+
+    df_filtrado = df_hist.copy()
+
+    if filtro_cliente != "(Todos)":
+        df_filtrado = df_filtrado[df_filtrado["Cliente"] == filtro_cliente]
+
+    if filtro_resultado != "(Todos)":
+        df_filtrado = df_filtrado[df_filtrado["Resultado"] == filtro_resultado]
+
+    st.dataframe(df_filtrado, width="stretch")
+# ---------------- MAPA ----------------
+
+def mostrar_mapa(df, cfg):
+
+    st.title("🗺️ Mapa de clientes")
+
+    df_map = df.dropna(subset=["Latitud", "Longitud"]).copy()
+
+    if df_map.empty:
+        st.warning("No hay clientes con coordenadas geográficas.")
+        return
+
+    # Centro del mapa
+    lat_centro = df_map["Latitud"].mean()
+    lng_centro = df_map["Longitud"].mean()
+
+    mapa = folium.Map(location=[lat_centro, lng_centro], zoom_start=7)
+
+    for _, row in df_map.iterrows():
+        popup = f"""
+        <b>{row['Nome']}</b><br>
+        {row['Morada']}<br>
+        {row['Localidade']}<br>
+        Estado: {row['Estado']}<br>
+        <a href='{row['URL_Google_Maps']}' target='_blank'>Google Maps</a>
+        """
+        folium.Marker(
+            [row["Latitud"], row["Longitud"]],
+            popup=popup,
+            tooltip=row["Nome"]
+        ).add_to(mapa)
+
+    st_folium(mapa, width="100%", height=600)
+
+
+# ---------------- HEATMAP ----------------
+
+def mostrar_heatmap(df, cfg):
+
+    st.title("🔥 Heatmap de clientes")
+
+    df_hm = df.dropna(subset=["Latitud", "Longitud"]).copy()
+
+    if df_hm.empty:
+        st.warning("No hay clientes con coordenadas para generar el heatmap.")
+        return
+
+    lat_centro = df_hm["Latitud"].mean()
+    lng_centro = df_hm["Longitud"].mean()
+
+    mapa = folium.Map(location=[lat_centro, lng_centro], zoom_start=7)
+
+    puntos = df_hm[["Latitud", "Longitud"]].values.tolist()
+    HeatMap(puntos).add_to(mapa)
+
+    st_folium(mapa, width="100%", height=600)
+
+
+# ---------------- RUTAS ----------------
+
+def mostrar_rutas(df, cfg):
+
+    st.title("🚗 Planificador de rutas")
+
+    df_ruta = df.dropna(subset=["Latitud", "Longitud"]).copy()
+
+    if df_ruta.empty:
+        st.warning("No hay clientes con coordenadas para generar rutas.")
+        return
+
+    st.subheader("📍 Selección de clientes")
+
+    seleccion = st.multiselect(
+        "Selecciona los clientes que deseas visitar:",
+        df_ruta["Nome"].tolist()
+    )
+
+    if not seleccion:
+        st.info("Selecciona al menos un cliente para generar la ruta.")
+        return
+
+    df_sel = df_ruta[df_ruta["Nome"].isin(seleccion)]
+
+    st.subheader("🚦 Punto de inicio")
+
+    inicio = st.selectbox(
+        "Cliente inicial",
+        df_sel["Nome"].tolist()
+    )
+
+    fila_inicio = df_sel[df_sel["Nome"] == inicio].iloc[0]
+    start_lat = fila_inicio["Latitud"]
+    start_lng = fila_inicio["Longitud"]
+
+    st.subheader("🧭 Generar ruta")
+
+    if st.button("📍 Calcular ruta"):
+
+        df_orden = greedy_route(df_sel, start_lat, start_lng)
+
+        st.success("Ruta generada correctamente.")
+
+        # Mostrar tabla
+        st.dataframe(
+            df_orden[["Nome", "Morada", "Localidade", "Provincia"]],
+            width="stretch"
+        )
+
+        # Mapa de ruta
+        lat_centro = df_orden["Latitud"].mean()
+        lng_centro = df_orden["Longitud"].mean()
+
+        mapa = folium.Map(location=[lat_centro, lng_centro], zoom_start=8)
+
+        puntos = []
+
+        for _, row in df_orden.iterrows():
+            puntos.append([row["Latitud"], row["Longitud"]])
+            folium.Marker(
+                [row["Latitud"], row["Longitud"]],
+                tooltip=row["Nome"]
+            ).add_to(mapa)
+
+        folium.PolyLine(puntos, color="blue", weight=4).add_to(mapa)
+
+        st_folium(mapa, width="100%", height=600)
+
+        # Exportación
+        st.subheader("📤 Exportar ruta")
+
+        df_orden.to_excel("ruta_generada.xlsx", index=False)
+        st.success("Ruta exportada como ruta_generada.xlsx")
+# ---------------- MAPA ----------------
+
+def mostrar_mapa(df, cfg):
+
+    st.title("🗺️ Mapa de clientes")
+
+    df_map = df.dropna(subset=["Latitud", "Longitud"]).copy()
+
+    if df_map.empty:
+        st.warning("No hay clientes con coordenadas geográficas.")
+        return
+
+    # Centro del mapa
+    lat_centro = df_map["Latitud"].mean()
+    lng_centro = df_map["Longitud"].mean()
+
+    mapa = folium.Map(location=[lat_centro, lng_centro], zoom_start=7)
+
+    for _, row in df_map.iterrows():
+        popup = f"""
+        <b>{row['Nome']}</b><br>
+        {row['Morada']}<br>
+        {row['Localidade']}<br>
+        Estado: {row['Estado']}<br>
+        <a href='{row['URL_Google_Maps']}' target='_blank'>Google Maps</a>
+        """
+        folium.Marker(
+            [row["Latitud"], row["Longitud"]],
+            popup=popup,
+            tooltip=row["Nome"]
+        ).add_to(mapa)
+
+    st_folium(mapa, width="100%", height=600)
+
+
+# ---------------- HEATMAP ----------------
+
+def mostrar_heatmap(df, cfg):
+
+    st.title("🔥 Heatmap de clientes")
+
+    df_hm = df.dropna(subset=["Latitud", "Longitud"]).copy()
+
+    if df_hm.empty:
+        st.warning("No hay clientes con coordenadas para generar el heatmap.")
+        return
+
+    lat_centro = df_hm["Latitud"].mean()
+    lng_centro = df_hm["Longitud"].mean()
+
+    mapa = folium.Map(location=[lat_centro, lng_centro], zoom_start=7)
+
+    puntos = df_hm[["Latitud", "Longitud"]].values.tolist()
+    HeatMap(puntos).add_to(mapa)
+
+    st_folium(mapa, width="100%", height=600)
+
+
+# ---------------- RUTAS ----------------
+
+def mostrar_rutas(df, cfg):
+
+    st.title("🚗 Planificador de rutas")
+
+    df_ruta = df.dropna(subset=["Latitud", "Longitud"]).copy()
+
+    if df_ruta.empty:
+        st.warning("No hay clientes con coordenadas para generar rutas.")
+        return
+
+    st.subheader("📍 Selección de clientes")
+
+    seleccion = st.multiselect(
+        "Selecciona los clientes que deseas visitar:",
+        df_ruta["Nome"].tolist()
+    )
+
+    if not seleccion:
+        st.info("Selecciona al menos un cliente para generar la ruta.")
+        return
+
+    df_sel = df_ruta[df_ruta["Nome"].isin(seleccion)]
+
+    st.subheader("🚦 Punto de inicio")
+
+    inicio = st.selectbox(
+        "Cliente inicial",
+        df_sel["Nome"].tolist()
+    )
+
+    fila_inicio = df_sel[df_sel["Nome"] == inicio].iloc[0]
+    start_lat = fila_inicio["Latitud"]
+    start_lng = fila_inicio["Longitud"]
+
+    st.subheader("🧭 Generar ruta")
+
+    if st.button("📍 Calcular ruta"):
+
+        df_orden = greedy_route(df_sel, start_lat, start_lng)
+
+        st.success("Ruta generada correctamente.")
+
+        # Mostrar tabla
+        st.dataframe(
+            df_orden[["Nome", "Morada", "Localidade", "Provincia"]],
+            width="stretch"
+        )
+
+        # Mapa de ruta
+        lat_centro = df_orden["Latitud"].mean()
+        lng_centro = df_orden["Longitud"].mean()
+
+        mapa = folium.Map(location=[lat_centro, lng_centro], zoom_start=8)
+
+        puntos = []
+
+        for _, row in df_orden.iterrows():
+            puntos.append([row["Latitud"], row["Longitud"]])
+            folium.Marker(
+                [row["Latitud"], row["Longitud"]],
+                tooltip=row["Nome"]
+            ).add_to(mapa)
+
+        folium.PolyLine(puntos, color="blue", weight=4).add_to(mapa)
+
+        st_folium(mapa, width="100%", height=600)
+
+        # Exportación
+        st.subheader("📤 Exportar ruta")
+
+        df_orden.to_excel("ruta_generada.xlsx", index=False)
+        st.success("Ruta exportada como ruta_generada.xlsx")
+if __name__ == "__main__":
+    main()
